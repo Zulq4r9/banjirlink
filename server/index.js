@@ -335,6 +335,57 @@ app.get('/api/pledges', async (req, res) => {
   }
 });
 
+// GET /api/stations - list JPS river level stations
+app.get('/api/stations', async (req, res) => {
+  try {
+    const result = await docClient.send(new ScanCommand({ TableName: TABLES.STATIONS }));
+    res.json({ count: (result.Items || []).length, data: result.Items || [] });
+  } catch (err) {
+    console.error('GET /api/stations error:', err);
+    res.status(500).json({ error: 'Failed to load river stations' });
+  }
+});
+
+// POST /api/stations/:stationId/simulate-rise - demo button to push/reset danger threshold
+app.post('/api/stations/:stationId/simulate-rise', async (req, res) => {
+  try {
+    const { stationId } = req.params;
+    const reset = Boolean(req.body?.reset);
+
+    const existing = await docClient.send(
+      new GetCommand({ TableName: TABLES.STATIONS, Key: { stationId } })
+    );
+    if (!existing.Item) {
+      return res.status(404).json({ error: 'Station not found' });
+    }
+
+    const s = existing.Item;
+    const newLevel = reset
+      ? Number((s.normalLevel || s.dangerLevel - 2.0).toFixed(2))
+      : Number((s.dangerLevel + 0.45).toFixed(2));
+    const alertStatus = newLevel >= s.dangerLevel ? 'danger' : 'normal';
+
+    const result = await docClient.send(
+      new UpdateCommand({
+        TableName: TABLES.STATIONS,
+        Key: { stationId },
+        UpdateExpression: 'SET waterLevel = :wl, alertStatus = :as, updatedAt = :now',
+        ExpressionAttributeValues: {
+          ':wl': newLevel,
+          ':as': alertStatus,
+          ':now': new Date().toISOString()
+        },
+        ReturnValues: 'ALL_NEW'
+      })
+    );
+
+    res.json(result.Attributes);
+  } catch (err) {
+    console.error('POST simulate-rise error:', err);
+    res.status(500).json({ error: 'Failed to simulate water level' });
+  }
+});
+
 // Serve React static build in production
 const clientDistPath = path.join(__dirname, '..', 'client', 'dist');
 app.use(express.static(clientDistPath));

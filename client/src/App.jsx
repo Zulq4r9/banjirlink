@@ -1,122 +1,457 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useEffect, useState, useCallback } from 'react';
+import BanjirMap from './components/BanjirMap';
+import './App.css';
 
-function App() {
-  const [count, setCount] = useState(0)
+export default function App() {
+  const [ppsList, setPpsList] = useState([]);
+  const [stations, setStations] = useState([]);
+  const [selectedPpsId, setSelectedPpsId] = useState(null);
+  const [itemFilter, setItemFilter] = useState('');
+  const [districtFilter, setDistrictFilter] = useState('');
+  const [mode, setMode] = useState('donor'); // 'donor' | 'officer' (secured by Cognito in Step 1.4)
+  const [message, setMessage] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  // Donor pledge form state
+  const [pledgeTarget, setPledgeTarget] = useState(null);
+  const [pledgeForm, setPledgeForm] = useState({
+    donorName: '',
+    donorOrg: 'Individual',
+    quantity: '',
+    note: ''
+  });
+
+  // Officer update forms state
+  const [officerForm, setOfficerForm] = useState({ occupants: 0, capacity: 100, status: 'open' });
+  const [newNeed, setNewNeed] = useState({
+    item: '',
+    category: 'Food & Water',
+    neededQty: '',
+    unit: 'packs',
+    urgency: 'high'
+  });
+
+  const loadData = useCallback(async () => {
+    try {
+      const params = new URLSearchParams();
+      if (itemFilter.trim()) params.set('item', itemFilter.trim());
+      if (districtFilter.trim()) params.set('district', districtFilter.trim());
+
+      const [ppsRes, stRes] = await Promise.all([
+        fetch(`/api/pps?${params.toString()}`),
+        fetch('/api/stations')
+      ]);
+
+      const ppsJson = await ppsRes.json();
+      const stJson = await stRes.json();
+      const list = ppsJson.data || [];
+
+      setPpsList(list);
+      setStations(stJson.data || []);
+
+      setSelectedPpsId((prev) => {
+        if (prev && list.some((p) => p.ppsId === prev)) return prev;
+        return list[0]?.ppsId || null;
+      });
+    } catch (err) {
+      setMessage(`Error loading data: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [itemFilter, districtFilter]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const selectedPps = ppsList.find((p) => p.ppsId === selectedPpsId) || null;
+
+  // Sync officer edit form when selected PPS changes
+  useEffect(() => {
+    if (selectedPps) {
+      setOfficerForm({
+        occupants: selectedPps.occupants,
+        capacity: selectedPps.capacity,
+        status: selectedPps.status
+      });
+    }
+  }, [selectedPps]);
+
+  async function handlePledgeSubmit(e) {
+    e.preventDefault();
+    if (!pledgeTarget || !selectedPps) return;
+    setMessage('');
+
+    const res = await fetch('/api/pledges', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ppsId: selectedPps.ppsId,
+        needId: pledgeTarget.needId,
+        donorName: pledgeForm.donorName,
+        donorOrg: pledgeForm.donorOrg,
+        quantity: Number(pledgeForm.quantity),
+        note: pledgeForm.note
+      })
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      setMessage(`Pledge failed: ${data.error}`);
+      return;
+    }
+
+    setMessage(`Pledged ${data.quantity} ${pledgeTarget.unit} of ${pledgeTarget.item} to ${selectedPps.name}.`);
+    setPledgeTarget(null);
+    setPledgeForm({ donorName: '', donorOrg: 'Individual', quantity: '', note: '' });
+    loadData();
+  }
+
+  async function handleOfficerUpdate(e) {
+    e.preventDefault();
+    if (!selectedPps) return;
+    setMessage('');
+
+    const res = await fetch(`/api/pps/${selectedPps.ppsId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        occupants: Number(officerForm.occupants),
+        capacity: Number(officerForm.capacity),
+        status: officerForm.status
+      })
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      setMessage(`Update failed: ${data.error}`);
+      return;
+    }
+    setMessage(`Updated ${data.name} (${data.occupants}/${data.capacity}, ${data.status.toUpperCase()}).`);
+    loadData();
+  }
+
+  async function handleAddNeed(e) {
+    e.preventDefault();
+    if (!selectedPps) return;
+    setMessage('');
+
+    const res = await fetch(`/api/pps/${selectedPps.ppsId}/needs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...newNeed,
+        neededQty: Number(newNeed.neededQty)
+      })
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      setMessage(`Could not add need: ${data.error}`);
+      return;
+    }
+    setMessage(`Added need "${data.item}" (${data.neededQty} ${data.unit}) to ${selectedPps.name}.`);
+    setNewNeed({ item: '', category: 'Food & Water', neededQty: '', unit: 'packs', urgency: 'high' });
+    loadData();
+  }
+
+  async function handleSimulateRise(station) {
+    const isAlreadyDanger = station.alertStatus === 'danger' || station.waterLevel >= station.dangerLevel;
+    const res = await fetch(`/api/stations/${station.stationId}/simulate-rise`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reset: isAlreadyDanger })
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setMessage(
+        data.alertStatus === 'danger'
+          ? `ALERT DEMO: ${data.name} crossed danger level (${data.waterLevel} m >= ${data.dangerLevel} m)!`
+          : `Reset ${data.name} back to normal (${data.waterLevel} m).`
+      );
+      loadData();
+    }
+  }
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
+    <div className="app-shell">
+      <header className="topbar">
         <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
+          <h1>BanjirLink</h1>
+          <p className="subtitle">Real-time PPS Capacity, Supply Needs &amp; JPS River Levels</p>
         </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
+        <div className="mode-switch">
+          <button
+            className={mode === 'donor' ? 'active' : ''}
+            onClick={() => setMode('donor')}
+          >
+            Donor / NGO View
+          </button>
+          <button
+            className={mode === 'officer' ? 'active' : ''}
+            onClick={() => setMode('officer')}
+          >
+            PPS Officer View
+          </button>
+        </div>
+      </header>
+
+      <section className="filter-bar">
+        <input
+          type="text"
+          placeholder="Filter by needed item (e.g. diapers, water, medicine)..."
+          value={itemFilter}
+          onChange={(e) => setItemFilter(e.target.value)}
+        />
+        <input
+          type="text"
+          placeholder="Filter by district (e.g. Petaling, Kota Bharu)..."
+          value={districtFilter}
+          onChange={(e) => setDistrictFilter(e.target.value)}
+        />
+        <button onClick={() => { setItemFilter(''); setDistrictFilter(''); }}>Clear</button>
       </section>
 
-      <div className="ticks"></div>
+      {message && <div className="banner">{message}</div>}
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+      <main className="main-grid">
+        <div className="left-column">
+          <BanjirMap
+            ppsList={ppsList}
+            stations={stations}
+            selectedPpsId={selectedPpsId}
+            onSelectPps={setSelectedPpsId}
+          />
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
-  )
+          <div className="card">
+            <h3>JPS River Water Levels (Demo Trigger)</h3>
+            {stations.length === 0 ? (
+              <p className="muted">No river stations seeded yet.</p>
+            ) : (
+              <div className="station-list">
+                {stations.map((st) => {
+                  const isDanger = st.alertStatus === 'danger' || st.waterLevel >= st.dangerLevel;
+                  return (
+                    <div key={st.stationId} className={`station-row ${isDanger ? 'danger' : ''}`}>
+                      <div>
+                        <strong>{st.name}</strong>
+                        <div className="muted">
+                          {st.district}, {st.state} — <b>{st.waterLevel} m</b> (Danger: {st.dangerLevel} m)
+                        </div>
+                      </div>
+                      <button
+                        className={isDanger ? 'btn-secondary' : 'btn-danger'}
+                        onClick={() => handleSimulateRise(st)}
+                      >
+                        {isDanger ? 'Reset Level' : 'Simulate Rise'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <aside className="right-column">
+          <div className="card">
+            <h3>Relief Centres ({ppsList.length})</h3>
+            {loading ? (
+              <p className="muted">Loading PPS centres...</p>
+            ) : (
+              <div className="pps-tabs">
+                {ppsList.map((pps) => (
+                  <button
+                    key={pps.ppsId}
+                    className={`pps-chip ${pps.ppsId === selectedPpsId ? 'selected' : ''}`}
+                    onClick={() => { setSelectedPpsId(pps.ppsId); setPledgeTarget(null); }}
+                  >
+                    <span className={`badge badge-${pps.status}`}>{pps.status}</span>
+                    <span>{pps.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {selectedPps && (
+            <div className="card">
+              <div className="pps-header">
+                <div>
+                  <h2>{selectedPps.name}</h2>
+                  <p className="muted">{selectedPps.district}, {selectedPps.state}</p>
+                </div>
+                <span className={`badge badge-${selectedPps.status}`}>
+                  {selectedPps.status.toUpperCase()}
+                </span>
+              </div>
+
+              <div className="capacity-box">
+                <div className="row-between">
+                  <span>Occupants vs. Capacity</span>
+                  <strong>{selectedPps.occupants} / {selectedPps.capacity}</strong>
+                </div>
+                <div className="progress-track">
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width: `${Math.min(100, Math.round((selectedPps.occupants / selectedPps.capacity) * 100))}%`,
+                      background: selectedPps.status === 'full' ? '#dc2626' : '#2563eb'
+                    }}
+                  />
+                </div>
+              </div>
+
+              <h3>Supply Needs (Needed vs. Already Pledged)</h3>
+              {(selectedPps.needs || []).length === 0 ? (
+                <p className="muted">No active needs listed.</p>
+              ) : (
+                <div className="needs-list">
+                  {selectedPps.needs.map((n) => {
+                    const remaining = Math.max(0, n.neededQty - (n.pledgedQty || 0));
+                    const pct = Math.min(100, Math.round(((n.pledgedQty || 0) / n.neededQty) * 100));
+                    return (
+                      <div key={n.needId} className="need-item">
+                        <div className="row-between">
+                          <div>
+                            <strong>{n.item}</strong>{' '}
+                            <span className={`urgency urgency-${n.urgency}`}>{n.urgency}</span>
+                          </div>
+                          {mode === 'donor' && remaining > 0 && (
+                            <button className="btn-primary" onClick={() => setPledgeTarget(n)}>
+                              Pledge
+                            </button>
+                          )}
+                        </div>
+                        <div className="muted small">
+                          Pledged: <b>{n.pledgedQty || 0}</b> / Needed: <b>{n.neededQty} {n.unit}</b>{' '}
+                          ({remaining > 0 ? `${remaining} still needed` : 'Fulfilled'})
+                        </div>
+                        <div className="progress-track">
+                          <div
+                            className="progress-fill"
+                            style={{ width: `${pct}%`, background: remaining === 0 ? '#16a34a' : '#f59e0b' }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {mode === 'donor' && pledgeTarget && (
+                <form className="subform" onSubmit={handlePledgeSubmit}>
+                  <h4>Pledge: {pledgeTarget.item}</h4>
+                  <input
+                    required
+                    placeholder="Your name"
+                    value={pledgeForm.donorName}
+                    onChange={(e) => setPledgeForm({ ...pledgeForm, donorName: e.target.value })}
+                  />
+                  <input
+                    placeholder="NGO / Organisation (or Individual)"
+                    value={pledgeForm.donorOrg}
+                    onChange={(e) => setPledgeForm({ ...pledgeForm, donorOrg: e.target.value })}
+                  />
+                  <input
+                    required
+                    type="number"
+                    min="1"
+                    placeholder={`Quantity (${pledgeTarget.unit})`}
+                    value={pledgeForm.quantity}
+                    onChange={(e) => setPledgeForm({ ...pledgeForm, quantity: e.target.value })}
+                  />
+                  <input
+                    placeholder="Drop-off note (optional)"
+                    value={pledgeForm.note}
+                    onChange={(e) => setPledgeForm({ ...pledgeForm, note: e.target.value })}
+                  />
+                  <div className="form-actions">
+                    <button type="submit" className="btn-primary">Confirm Pledge</button>
+                    <button type="button" className="btn-secondary" onClick={() => setPledgeTarget(null)}>
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {mode === 'officer' && (
+                <>
+                  <form className="subform" onSubmit={handleOfficerUpdate}>
+                    <h4>Update PPS Capacity &amp; Status</h4>
+                    <div className="form-grid-3">
+                      <label>
+                        Occupants
+                        <input
+                          type="number"
+                          min="0"
+                          value={officerForm.occupants}
+                          onChange={(e) => setOfficerForm({ ...officerForm, occupants: e.target.value })}
+                        />
+                      </label>
+                      <label>
+                        Capacity
+                        <input
+                          type="number"
+                          min="1"
+                          value={officerForm.capacity}
+                          onChange={(e) => setOfficerForm({ ...officerForm, capacity: e.target.value })}
+                        />
+                      </label>
+                      <label>
+                        Status
+                        <select
+                          value={officerForm.status}
+                          onChange={(e) => setOfficerForm({ ...officerForm, status: e.target.value })}
+                        >
+                          <option value="open">Open</option>
+                          <option value="full">Full</option>
+                          <option value="closed">Closed</option>
+                        </select>
+                      </label>
+                    </div>
+                    <button type="submit" className="btn-primary">Save PPS Status</button>
+                  </form>
+
+                  <form className="subform" onSubmit={handleAddNeed}>
+                    <h4>Add Supply Need</h4>
+                    <input
+                      required
+                      placeholder="Item name (e.g. Sanitary pads)"
+                      value={newNeed.item}
+                      onChange={(e) => setNewNeed({ ...newNeed, item: e.target.value })}
+                    />
+                    <div className="form-grid-3">
+                      <input
+                        required
+                        type="number"
+                        min="1"
+                        placeholder="Qty"
+                        value={newNeed.neededQty}
+                        onChange={(e) => setNewNeed({ ...newNeed, neededQty: e.target.value })}
+                      />
+                      <input
+                        placeholder="Unit (packs)"
+                        value={newNeed.unit}
+                        onChange={(e) => setNewNeed({ ...newNeed, unit: e.target.value })}
+                      />
+                      <select
+                        value={newNeed.urgency}
+                        onChange={(e) => setNewNeed({ ...newNeed, urgency: e.target.value })}
+                      >
+                        <option value="high">High</option>
+                        <option value="medium">Medium</option>
+                        <option value="low">Low</option>
+                      </select>
+                    </div>
+                    <button type="submit" className="btn-primary">Add Need</button>
+                  </form>
+                </>
+              )}
+            </div>
+          )}
+        </aside>
+      </main>
+    </div>
+  );
 }
-
-export default App
