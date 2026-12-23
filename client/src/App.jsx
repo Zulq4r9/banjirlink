@@ -12,6 +12,22 @@ export default function App() {
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(true);
 
+  // Cognito officer auth state
+  const [authConfig, setAuthConfig] = useState({
+    region: 'ap-southeast-2',
+    userPoolId: '',
+    clientId: ''
+  });
+  const [accessToken, setAccessToken] = useState(
+    () => sessionStorage.getItem('banjirlink_officer_token') || ''
+  );
+  const [officerEmail, setOfficerEmail] = useState(
+    () => sessionStorage.getItem('banjirlink_officer_email') || ''
+  );
+  const [loginForm, setLoginForm] = useState({ username: '', password: '' });
+  const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
   // Donor pledge form state
   const [pledgeTarget, setPledgeTarget] = useState(null);
   const [pledgeForm, setPledgeForm] = useState({
@@ -30,6 +46,15 @@ export default function App() {
     unit: 'packs',
     urgency: 'high'
   });
+
+  useEffect(() => {
+    fetch('/api/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg) => {
+        if (cfg) setAuthConfig(cfg);
+      })
+      .catch(() => {});
+  }, []);
 
   const loadData = useCallback(async () => {
     try {
@@ -77,6 +102,82 @@ export default function App() {
     }
   }, [selectedPps]);
 
+  function clearOfficerSession(notice = '') {
+    sessionStorage.removeItem('banjirlink_officer_token');
+    sessionStorage.removeItem('banjirlink_officer_email');
+    setAccessToken('');
+    setOfficerEmail('');
+    if (notice) setMessage(notice);
+  }
+
+  async function handleOfficerLogin(e) {
+    e.preventDefault();
+    setAuthError('');
+    setMessage('');
+
+    if (!authConfig.clientId) {
+      setAuthError('Cognito client ID is not configured on the server.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const region = authConfig.region || 'ap-southeast-2';
+      const endpoint = `https://cognito-idp.${region}.amazonaws.com/`;
+      const username = loginForm.username.trim();
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-amz-json-1.1',
+          'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth'
+        },
+        body: JSON.stringify({
+          AuthFlow: 'USER_PASSWORD_AUTH',
+          ClientId: authConfig.clientId,
+          AuthParameters: {
+            USERNAME: username,
+            PASSWORD: loginForm.password
+          }
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.message || data.Message || 'Sign-in failed.');
+        return;
+      }
+
+      if (data.ChallengeName === 'NEW_PASSWORD_REQUIRED') {
+        setAuthError(
+          'Temporary password detected. Set a permanent password in Cognito first.'
+        );
+        return;
+      }
+
+      const token = data.AuthenticationResult?.AccessToken || '';
+      if (!token) {
+        setAuthError('Cognito did not return an access token.');
+        return;
+      }
+
+      sessionStorage.setItem('banjirlink_officer_token', token);
+      sessionStorage.setItem('banjirlink_officer_email', username);
+      setAccessToken(token);
+      setOfficerEmail(username);
+      setLoginForm({ username: '', password: '' });
+      setMessage(`Signed in as ${username}.`);
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function handleOfficerLogout() {
+    clearOfficerSession('Signed out of Officer View.');
+  }
+
   async function handlePledgeSubmit(e) {
     e.preventDefault();
     if (!pledgeTarget || !selectedPps) return;
@@ -112,9 +213,17 @@ export default function App() {
     if (!selectedPps) return;
     setMessage('');
 
+    if (!accessToken) {
+      setMessage('Please sign in as an officer before updating PPS status.');
+      return;
+    }
+
     const res = await fetch(`/api/pps/${selectedPps.ppsId}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
       body: JSON.stringify({
         occupants: Number(officerForm.occupants),
         capacity: Number(officerForm.capacity),
@@ -124,6 +233,10 @@ export default function App() {
 
     const data = await res.json();
     if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        clearOfficerSession(`Update failed (${res.status}): ${data.error}`);
+        return;
+      }
       setMessage(`Update failed: ${data.error}`);
       return;
     }
@@ -136,9 +249,17 @@ export default function App() {
     if (!selectedPps) return;
     setMessage('');
 
+    if (!accessToken) {
+      setMessage('Please sign in as an officer before adding supply needs.');
+      return;
+    }
+
     const res = await fetch(`/api/pps/${selectedPps.ppsId}/needs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
       body: JSON.stringify({
         ...newNeed,
         neededQty: Number(newNeed.neededQty)
@@ -147,6 +268,10 @@ export default function App() {
 
     const data = await res.json();
     if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        clearOfficerSession(`Could not add need (${res.status}): ${data.error}`);
+        return;
+      }
       setMessage(`Could not add need: ${data.error}`);
       return;
     }
@@ -254,6 +379,45 @@ export default function App() {
         </div>
 
         <aside className="right-column">
+          {mode === 'officer' && !accessToken && (
+            <div className="card">
+              <h3>PPS Officer Sign-In</h3>
+              <p className="muted">
+                Sign in with a Cognito account in the <code>officers</code> group.
+              </p>
+              {authError && <div className="banner">{authError}</div>}
+              <form className="subform" onSubmit={handleOfficerLogin}>
+                <input
+                  required
+                  placeholder="Officer email or username"
+                  value={loginForm.username}
+                  onChange={(e) => setLoginForm({ ...loginForm, username: e.target.value })}
+                />
+                <input
+                  required
+                  type="password"
+                  placeholder="Password"
+                  value={loginForm.password}
+                  onChange={(e) => setLoginForm({ ...loginForm, password: e.target.value })}
+                />
+                <button type="submit" className="btn-primary" disabled={authBusy}>
+                  {authBusy ? 'Signing in...' : 'Sign In'}
+                </button>
+              </form>
+            </div>
+          )}
+
+          {mode === 'officer' && accessToken && (
+            <div className="card row-between">
+              <span className="muted">
+                Officer: <strong>{officerEmail || 'Authenticated'}</strong>
+              </span>
+              <button type="button" className="btn-secondary" onClick={handleOfficerLogout}>
+                Sign Out
+              </button>
+            </div>
+          )}
+
           <div className="card">
             <h3>Relief Centres ({ppsList.length})</h3>
             {loading ? (
@@ -375,7 +539,7 @@ export default function App() {
                 </form>
               )}
 
-              {mode === 'officer' && (
+              {mode === 'officer' && accessToken && (
                 <>
                   <form className="subform" onSubmit={handleOfficerUpdate}>
                     <h4>Update PPS Capacity &amp; Status</h4>

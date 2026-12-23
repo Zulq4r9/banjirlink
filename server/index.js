@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const crypto = require('crypto');
+const { requireOfficer } = require('./auth');
 const {
   ScanCommand,
   GetCommand,
@@ -108,7 +109,7 @@ app.get('/api/pps/:ppsId', async (req, res) => {
 });
 
 // POST /api/pps - create a PPS centre
-app.post('/api/pps', async (req, res) => {
+app.post('/api/pps', requireOfficer, async (req, res) => {
   try {
     const { name, district, state, lat, lng, capacity, occupants = 0, status = 'open' } = req.body;
     if (!name || !district || !state || lat == null || lng == null || capacity == null) {
@@ -142,56 +143,38 @@ app.post('/api/pps', async (req, res) => {
 });
 
 // PATCH /api/pps/:ppsId - update occupants, capacity, or status (officer flow)
-app.patch('/api/pps/:ppsId', async (req, res) => {
+app.patch('/api/pps/:ppsId', requireOfficer, async (req, res) => {
   try {
-    const { ppsId } = req.params;
-    const { occupants, capacity, status } = req.body;
+    const { occupants, capacity, status } = req.body || {};
 
-    const updates = [];
-    const names = {};
-    const values = { ':now': new Date().toISOString() };
+    const updateFields = ['#updatedAt = :updatedAt'];
+    const expressionNames = { '#updatedAt': 'updatedAt' };
+    const expressionValues = { ':updatedAt': new Date().toISOString() };
 
     if (occupants !== undefined) {
-      const occ = Number(occupants);
-      if (Number.isNaN(occ) || occ < 0) {
-        return res.status(400).json({ error: 'occupants must be a non-negative number' });
-      }
-      updates.push('occupants = :occ');
-      values[':occ'] = occ;
+      updateFields.push('#occupants = :occupants');
+      expressionNames['#occupants'] = 'occupants';
+      expressionValues[':occupants'] = Number(occupants);
     }
-
     if (capacity !== undefined) {
-      const cap = Number(capacity);
-      if (Number.isNaN(cap) || cap <= 0) {
-        return res.status(400).json({ error: 'capacity must be greater than 0' });
-      }
-      updates.push('capacity = :cap');
-      values[':cap'] = cap;
+      updateFields.push('#capacity = :capacity');
+      expressionNames['#capacity'] = 'capacity';
+      expressionValues[':capacity'] = Number(capacity);
     }
-
     if (status !== undefined) {
-      if (!ALLOWED_STATUSES.has(status)) {
-        return res.status(400).json({ error: 'status must be open, full, or closed' });
-      }
-      updates.push('#st = :st');
-      names['#st'] = 'status';
-      values[':st'] = status;
+      updateFields.push('#status = :status');
+      expressionNames['#status'] = 'status';
+      expressionValues[':status'] = status;
     }
-
-    if (updates.length === 0) {
-      return res.status(400).json({ error: 'Provide occupants, capacity, or status to update' });
-    }
-
-    updates.push('updatedAt = :now');
 
     const result = await docClient.send(
       new UpdateCommand({
         TableName: TABLES.PPS,
-        Key: { ppsId },
-        UpdateExpression: `SET ${updates.join(', ')}`,
+        Key: { ppsId: req.params.ppsId },
+        UpdateExpression: `SET ${updateFields.join(', ')}`,
+        ExpressionAttributeNames: expressionNames,
+        ExpressionAttributeValues: expressionValues,
         ConditionExpression: 'attribute_exists(ppsId)',
-        ExpressionAttributeNames: Object.keys(names).length ? names : undefined,
-        ExpressionAttributeValues: values,
         ReturnValues: 'ALL_NEW'
       })
     );
@@ -207,7 +190,7 @@ app.patch('/api/pps/:ppsId', async (req, res) => {
 });
 
 // POST /api/pps/:ppsId/needs - add a supply need to a PPS
-app.post('/api/pps/:ppsId/needs', async (req, res) => {
+app.post('/api/pps/:ppsId/needs', requireOfficer, async (req, res) => {
   try {
     const { ppsId } = req.params;
     const { item, category = 'General', neededQty, unit = 'units', urgency = 'medium' } = req.body;
@@ -240,7 +223,7 @@ app.post('/api/pps/:ppsId/needs', async (req, res) => {
 });
 
 // DELETE /api/pps/:ppsId/needs/:needId - remove a need
-app.delete('/api/pps/:ppsId/needs/:needId', async (req, res) => {
+app.delete('/api/pps/:ppsId/needs/:needId', requireOfficer, async (req, res) => {
   try {
     const { ppsId, needId } = req.params;
     await docClient.send(
@@ -344,6 +327,15 @@ app.get('/api/stations', async (req, res) => {
     console.error('GET /api/stations error:', err);
     res.status(500).json({ error: 'Failed to load river stations' });
   }
+});
+
+// GET /api/config - public Cognito settings for the SPA
+app.get('/api/config', (req, res) => {
+  res.json({
+    region: process.env.AWS_REGION || 'ap-southeast-2',
+    userPoolId: process.env.COGNITO_USER_POOL_ID || '',
+    clientId: process.env.COGNITO_CLIENT_ID || ''
+  });
 });
 
 // POST /api/stations/:stationId/simulate-rise - demo button to push/reset danger threshold
