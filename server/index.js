@@ -1,4 +1,8 @@
 require('dotenv').config();
+const { SNSClient, PublishCommand, SubscribeCommand } = require('@aws-sdk/client-sns');
+
+const snsClient = new SNSClient({ region: process.env.AWS_REGION || 'ap-southeast-2' });
+const SNS_TOPIC_ARN = process.env.SNS_TOPIC_ARN || '';
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -370,11 +374,53 @@ app.post('/api/stations/:stationId/simulate-rise', async (req, res) => {
         ReturnValues: 'ALL_NEW'
       })
     );
-
+    if (alertStatus === 'danger' && s.alertStatus !== 'danger' && SNS_TOPIC_ARN) {
+    await snsClient.send(
+      new PublishCommand({
+        TopicArn: SNS_TOPIC_ARN,
+        Subject: `BanjirLink Flood Alert: ${s.name}`,
+        Message: [
+          'DANGER LEVEL EXCEEDED (Dashboard Demo Trigger)',
+          `Station: ${s.name}`,
+          `District: ${s.district}, ${s.state}`,
+          `Current Level: ${newLevel} m (Danger threshold: ${s.dangerLevel} m)`,
+          `Time: ${new Date().toISOString()}`
+        ].join('\n')
+      })
+    );
+  }
     res.json(result.Attributes);
   } catch (err) {
     console.error('POST simulate-rise error:', err);
     res.status(500).json({ error: 'Failed to simulate water level' });
+  }
+});
+
+// POST /api/alerts/subscribe - subscribe an email to the SNS flood alert topic
+app.post('/api/alerts/subscribe', async (req, res) => {
+  try {
+    const email = (req.body?.email || '').trim();
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: 'Valid email address is required' });
+    }
+    if (!SNS_TOPIC_ARN) {
+      return res.status(503).json({ error: 'SNS topic is not configured' });
+    }
+
+    await snsClient.send(
+      new SubscribeCommand({
+        TopicArn: SNS_TOPIC_ARN,
+        Protocol: 'email',
+        Endpoint: email
+      })
+    );
+
+    res.status(201).json({
+      message: `Confirmation email sent to ${email}. Please check your inbox to confirm.`
+    });
+  } catch (err) {
+    console.error('POST /api/alerts/subscribe error:', err);
+    res.status(500).json({ error: 'Failed to subscribe email' });
   }
 });
 
